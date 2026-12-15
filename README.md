@@ -141,5 +141,41 @@ git clone https://github.com/no5ix/tab-to-find ${ZSH_CUSTOM:-~/.oh-my-zsh/custom
 1. 然后`vim ~/.zshrc`, 找到七八十行左右 `plugins=(git)` 的位置 比如原来是 `plugins=(git)` 则改为 `plugins=(git tab-to-find)`
 2. `source ~/.zshrc` 或者重启 zsh
 
+# Performance
 
+Picking a path in the fzf window completes the command line immediately: the `fd` walk that
+feeds fzf is killed the moment a selection is made, so the recursive search no longer has
+to finish before the path shows up. That wait was the 2-5 second freeze of the command line
+in the macOS built-in Terminal.app.
 
+Options, set them in `~/.zshrc` before sourcing the plugin:
+
+- `tab_to_find_max_results` - maximum number of candidates handed to fzf (default `50000`).
+- `__tab_to_find_repaint` - set to `reset-prompt` if your prompt needs a full redraw after a
+  completion (default is the lighter `redisplay`).
+
+# Testing
+
+```sh
+zsh tests/check-plugin.zsh   # fast checks, no terminal needed
+zsh tests/widget-zpty.zsh    # drives the widget in an interactive zsh on a pty
+```
+
+# 性能
+
+在 fzf 窗口里选中路径之后, 路径会立刻补全到命令行上: 给 fzf 供数据的 `fd` 搜索会在选中的
+那一刻被杀掉, 不用再等递归搜索跑完. 之前这个等待就是 macOS 自带 Terminal.app 里命令行卡住
+2-5 秒的原因.
+
+可选配置, 在 `~/.zshrc` 里 source 插件之前设置:
+
+- `tab_to_find_max_results` - 送给 fzf 的候选数量上限 (默认 `50000`)
+- `__tab_to_find_repaint` - 如果你的 prompt 需要在补全之后完整重绘, 就设为 `reset-prompt`
+  (默认是更轻量的 `redisplay`)
+
+# 测试
+
+```sh
+zsh tests/check-plugin.zsh
+zsh tests/widget-zpty.zsh
+```
