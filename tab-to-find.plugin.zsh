@@ -4,6 +4,21 @@
 # 20220820 hangzhou
 # 依赖 fd 和 fzf
 
+# zsh/system: $sysparams[pid] for unique fifo names, zsh/files: zf_rm so the
+# cleanup does not fork (forking is what makes widgets feel slow on macOS).
+zmodload zsh/system 2> /dev/null
+zmodload zsh/files 2> /dev/null
+if (( $+builtins[zf_rm] )); then
+    __tab_rm() { zf_rm -f "$@"; }
+else
+    __tab_rm() { command rm -f "$@"; }
+fi
+if (( $+builtins[zf_mkfifo] )); then
+    __tab_mkfifo() { zf_mkfifo "$@"; }
+else
+    __tab_mkfifo() { command mkfifo "$@"; }
+fi
+
 
 
 # cd into the directory of the selected file
@@ -28,13 +43,19 @@ cd() {
 
 __tab_fzf_bindings() {
     autoload is-at-least
-    fzf=$(__fzf_cmd_ex)
+    # The fzf version does not change during a shell session, so probe it once.
+    # Running `fzf --version` on every tab press forks a process for nothing.
+    if [ -z "$__tab_fzf_key_bindings" ]; then
+        fzf=$(__fzf_cmd_ex)
 
-    if $(is-at-least '0.21.0' $(${=fzf} --version)); then
-        echo 'shift-tab:up,tab:down,bspace:backward-delete-char/eof'
-    else
-        echo 'shift-tab:up,tab:down'
+        if $(is-at-least '0.21.0' $(${=fzf} --version)); then
+            __tab_fzf_key_bindings='shift-tab:up,tab:down,bspace:backward-delete-char/eof'
+        else
+            __tab_fzf_key_bindings='shift-tab:up,tab:down'
+        fi
     fi
+
+    echo "$__tab_fzf_key_bindings"
 }
 
 __fzf_cmd_ex() {
@@ -71,12 +92,12 @@ __pre_gen_subdir_res() {
         length=2
     else
         dir="${dir/#'~'/$HOME}"  # 把 ~/blabla 转为 /Users/musk 不然 -d 判断会有问题
-        length=$(( $(echo -n "$dir" | wc -c) + 2 ))  # 得到 dir 的字符串长度
+        length=$(( ${#dir} + 2 ))  # 得到 dir 的字符串长度
     fi
 
 #    echo "fd . $dir --follow -HI --exclude '.git' --exclude '.svn' $type_arg --max-depth 1 2>/dev/null | cut -b $(( ${length} ))- | command sed s'/\/$//'"
 
-    fd . "$dir" --follow --no-ignore-vcs --exclude '.git' --exclude '.svn' $fd_mode_args $(echo $type_arg) --max-depth 1 2>/dev/null | cut -b ${length}"-" | command sed s'/\/$//' | while read -r line; do
+    fd . "$dir" --follow --no-ignore-vcs --exclude '.git' --exclude '.svn' $fd_mode_args ${=type_arg} --max-depth 1 2>/dev/null | cut -b ${length}"-" | command sed s'/\/$//' | while read -r line; do
         if [[ "$line:u" == *"$seg:u"* ]]; then
             echo "$line"
         fi
@@ -122,26 +143,72 @@ __gen_fd_cmd() {
         length=2
     else
         dir="${dir/#'~'/$HOME}"  # 把 ~/blabla 转为 /Users/musk 不然 -d 判断会有问题
-        length=$(( $(echo -n "$dir" | wc -c) + 2 ))  # 得到 dir 的字符串长度
+        length=$(( ${#dir} + 2 ))  # 得到 dir 的字符串长度
     fi
 #    echo "fd . $dir --follow -HI --exclude '.git' --exclude '.svn' $type_arg --max-depth 1 2>/dev/null | cut -b ${length}"-" | command sed s'/\/$//'"
-    echo "fd . $dir --follow --no-ignore-vcs --exclude '.git' --exclude '.svn' $fd_mode_args $type_arg $max_depth_arg 2>/dev/null | cut -b ${length}"-" | command sed s'/\/$//'"
+    # Cap the candidate list (tab_to_find_max_results, default 50000): a recursive
+    # `fd --follow` from a home directory can stream hundreds of thousands of paths,
+    # which only makes fzf slower to fill. head exits, so the walk dies on SIGPIPE.
+    local max_results=${tab_to_find_max_results:-50000}
+    echo "fd . $dir --follow --no-ignore-vcs --exclude '.git' --exclude '.svn' $fd_mode_args $type_arg $max_depth_arg 2>/dev/null | cut -b ${length}"-" | command sed s'/\/$//' | head -n $max_results"
+}
+
+# Stop the fd walk that feeds fzf. With job control each background job is its
+# own process group, so killing the group takes fd, cut, sed and head down at
+# once. Without it the subshell dies and its children get SIGPIPE as soon as
+# they write into the fifo nobody reads any more.
+__tab_stop_fd_gen() {
+    local pid="$1"
+    [ -z "$pid" ] && return 0
+    kill -- "-$pid" 2>/dev/null
+    kill "$pid" 2>/dev/null
+    disown "$pid" 2>/dev/null
+    return 0
 }
 
 # Paste the selected file path(s) into the command line
+#
+# fd is a recursive walk and is usually still running when the user picks a
+# result. In a plain `fd | fzf | while read` pipeline zsh waits for *every*
+# stage, so the walk has to finish before LBUFFER is touched: that is the 2-5
+# second "stuck" delay right after pressing enter (fd sits quiet inside a big
+# subtree, so it does not even get the SIGPIPE that would end it early).
+# The walk therefore writes into a fifo and runs as a background job: fzf reads
+# the fifo, and the job is killed the moment fzf returns, so the selected path
+# lands on the command line immediately. The plain pipeline is kept as a
+# fallback for systems where the fifo cannot be created.
 __get_fd_result() {
 #    echo "\n s1 : \n"$1
 #    echo "\n"
 #    local cmd="command fd . --follow -HI --exclude '.git' --exclude '.svn' --type f --max-depth 5 2>/dev/null"
     local cmd="$1"
-    fzf_bindings=$(__tab_fzf_bindings)
-    setopt localoptions pipefail no_aliases 2> /dev/null
-    local item
+    # __tab_fzf_bindings is warmed up by _tab_complete, in the widget's own (non
+    # subshell) context, so the probe result survives across tab presses.
+    fzf_bindings="${__tab_fzf_key_bindings:-$(__tab_fzf_bindings)}"
+    setopt localoptions pipefail no_aliases no_notify 2> /dev/null
+    local item ret gen_pid fifo
+    local fzf_opts="--height ${FZF_TMUX_HEIGHT:-40%} --reverse --bind=ctrl-z:ignore --bind '${fzf_bindings}' $FZF_DEFAULT_OPTS $FZF_CTRL_T_OPTS"
 #    eval "$cmd" | FZF_DEFAULT_OPTS="--height ${FZF_TMUX_HEIGHT:-40%} --reverse --bind=ctrl-z:ignore $FZF_DEFAULT_OPTS $FZF_CTRL_T_OPTS" $(__fzf_cmd_ex) -m "$@" | while read item; do
-    eval "$cmd" | FZF_DEFAULT_OPTS="--height ${FZF_TMUX_HEIGHT:-40%} --reverse --bind=ctrl-z:ignore --bind '${fzf_bindings}' $FZF_DEFAULT_OPTS $FZF_CTRL_T_OPTS" $(__fzf_cmd_ex) -m --query "$2" | while read item; do
-        echo -n "${(q)item}"
-    done
-    local ret=$?
+    local tmpd="${TMPDIR:-/tmp}"
+    tmpd="${tmpd%/}"
+    fifo="$tmpd/tab-to-find.$$.${sysparams[pid]}"
+
+    if __tab_mkfifo "$fifo" 2>/dev/null; then
+        ( eval "$cmd" < /dev/null > "$fifo" 2>/dev/null ) &
+        gen_pid=$!
+        FZF_DEFAULT_OPTS="$fzf_opts" $(__fzf_cmd_ex) -m --query "$2" < "$fifo" | while read -r item; do
+            echo -n "${(q)item}"
+        done
+        ret=$?
+        __tab_stop_fd_gen "$gen_pid"
+    else
+        eval "$cmd" | FZF_DEFAULT_OPTS="$fzf_opts" $(__fzf_cmd_ex) -m --query "$2" | while read -r item; do
+            echo -n "${(q)item}"
+        done
+        ret=$?
+    fi
+
+    __tab_rm "$fifo"
     echo
     return $ret
 }
@@ -151,6 +218,10 @@ _tab_complete() {
     setopt localoptions nonomatch
     local l matches fzf tokens last_str fd_cmd fd_res seg cmd dir
     local is_pre_gen=0
+
+    # Cache the fzf key bindings here: __get_fd_result runs inside a command
+    # substitution, so a probe there would be thrown away and re-run on every tab.
+    __tab_fzf_bindings > /dev/null
 
     tokens=(${(z)LBUFFER})
     cmd=${tokens[1]}
@@ -176,7 +247,8 @@ _tab_complete() {
         
         l=$(__pre_gen_subdir_res $@)
     #   如果检测当前文件夹的只有一个返回结果, 而且不为空字符串则直接补全, 否则在子文件夹里递归搜索
-        if [[ $(echo $l | wc -l) -eq 1 && -n "$l" ]]; then
+        local l_lines=${#${(f)l}}
+        if [[ -n "$l" && $l_lines -eq 1 ]]; then
     #        echo "\n only 1: "$l
     #        echo "\n"
             is_pre_gen=1
@@ -256,14 +328,22 @@ _tab_complete() {
 #        echo "\n after LBUFFER: "${LBUFFER}
     fi
 
-    if [ $is_pre_gen -eq 1 ]; then
+    local ret=$?
+
+    # Repaint without re-running the prompt hooks: macOS Terminal.app is slow at
+    # repainting a whole prompt (precmd + prompt expansion), and that repaint is
+    # part of what makes the line look "stuck" right after fzf closes. The
+    # completion only edits the buffer, so a plain redisplay is enough.
+    # Set __tab_to_find_repaint=reset-prompt to get the old behaviour back.
+    if [ "${__tab_to_find_repaint:-redisplay}" = "reset-prompt" ]; then
+        zle reset-prompt
+    elif [ $is_pre_gen -eq 1 ]; then
         zle redisplay
         typeset -f zle-line-init >/dev/null && zle zle-line-init
-        return
+    else
+        zle redisplay
     fi
 
-    local ret=$?
-    zle reset-prompt
     return $ret
 }
 
@@ -286,14 +366,14 @@ tab-completion() {
     elif [[ "$last_str" = "~/" || "$last_str" = "~" ]]; then
         dir="~"
     else
-        dir="$(dirname -- "$last_str")"
+        dir="${last_str:h}"
     fi
 
     # 获取要放到 fzf 窗口的待搜字符串 seg
     if [[ "${last_str}" == "-"* || "${last_str}" == "--"* || "$last_str" = "../" || "$last_str" = ".." || "$last_str" = "~/" || "$last_str" = "~" ]]; then
         seg=""
     else
-        seg="$(basename -- "$last_str")"
+        seg="${last_str:t}"
         if [[ "${seg}" == *".." || "${seg}" == *"//" ]]; then
             seg=${seg%??}
         fi
@@ -318,8 +398,8 @@ tab-completion() {
     fd_type_2_cmd["anything"]="rm chmod chown cp mv ln"
 
     local shouldTakeover=0
-    # 注意下方代码的 $(echo ${fd_type_2_cmd["directory"]}) 比如得这么写不然会和 zsh 不兼容导致错误, 这么写是最好的兼容性
-    for cmd_str in $(echo ${fd_type_2_cmd["directory"]}); do
+    # 用 ${=...} 做单词拆分, 不要写成 $(echo ...): 每次 tab 都 fork 一个进程最费
+    for cmd_str in ${=fd_type_2_cmd["directory"]}; do
         if [ "$cmd" = "$cmd_str" ]; then
             shouldTakeover=1
             type_arg="--type directory"
@@ -327,7 +407,7 @@ tab-completion() {
         fi
     done
     if [ $shouldTakeover -ne 1 ]; then
-        for cmd_str in $(echo ${fd_type_2_cmd["file"]}); do
+        for cmd_str in ${=fd_type_2_cmd["file"]}; do
             if [ "$cmd" = "$cmd_str" ]; then
                 shouldTakeover=1
                 type_arg="--type file"
@@ -335,7 +415,7 @@ tab-completion() {
             fi
         done
         if [ $shouldTakeover -ne 1 ]; then
-            for cmd_str in $(echo ${fd_type_2_cmd["anything"]}); do
+            for cmd_str in ${=fd_type_2_cmd["anything"]}; do
                 if [ "$cmd" = "$cmd_str" ]; then
                     shouldTakeover=1
                     break
